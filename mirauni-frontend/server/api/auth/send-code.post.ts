@@ -1,11 +1,16 @@
 import crypto from 'crypto'
+import { getRequestIP } from 'h3'
 import { serverSupabaseServiceRole } from '#supabase/server'
-import { sendTencentSms, checkSmsRateLimit } from '~/server/utils/tencent-sms'
+import { sendTencentSms } from '~/server/utils/tencent-sms'
+import {
+    hashRateLimitIp,
+    releaseSmsSend,
+    reserveSmsSend
+} from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone } = await readBody(event)
 
-    // 验证手机号格式
     if (!phone || !/^1[3-9]\d{9}$/.test(phone)) {
         throw createError({
             statusCode: 400,
@@ -14,20 +19,19 @@ export default defineEventHandler(async (event) => {
     }
 
     const supabaseAdmin = serverSupabaseServiceRole(event)
+    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
+    const ipHash = hashRateLimitIp(ip)
 
-    // 检查发送频率限制（60秒一次，改用 service_role 以应对 sms_codes 的物理 RLS）
-    const rateCheck = await checkSmsRateLimit(phone, supabaseAdmin)
-    if (!rateCheck.canSend) {
+    // Database-backed reservation: survives process restarts and is atomic across instances.
+    const reservation = await reserveSmsSend(supabaseAdmin, { phone, ipHash })
+    if (!reservation.allowed) {
         throw createError({
             statusCode: 429,
-            message: `请${rateCheck.waitSeconds}秒后再试`
+            message: `请求过于频繁，请${reservation.wait_seconds ?? 60}秒后再试`
         })
     }
 
-    // 使用加密安全随机数生成 6 位随机验证码
     const code = crypto.randomInt(100000, 1000000).toString()
-
-    // 存储验证码（5分钟有效）
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
 
     const { error: saveError } = await supabaseAdmin
@@ -36,12 +40,15 @@ export default defineEventHandler(async (event) => {
             phone,
             code,
             expires_at: expiresAt,
-            created_at: new Date().toISOString()
+            created_at: new Date().toISOString(),
+            verify_attempts: 0,
+            locked_until: null
         }, {
             onConflict: 'phone'
         })
 
     if (saveError) {
+        await releaseSmsSend(supabaseAdmin, { phone, ipHash })
         console.error('保存验证码失败:', saveError)
         throw createError({
             statusCode: 500,
@@ -49,7 +56,6 @@ export default defineEventHandler(async (event) => {
         })
     }
 
-    // 发送短信（开发环境打印到控制台）
     if (process.dev) {
         console.log(`\n========================================`)
         console.log(`[DEV] 短信验证码`)
@@ -59,10 +65,11 @@ export default defineEventHandler(async (event) => {
         console.log(`========================================\n`)
     }
 
-    // 调用腾讯云短信发送
+    // In this isolated test environment SMS is mocked; no real phone number is contacted.
     const sent = await sendTencentSms({ phone, code })
 
     if (!sent && !process.dev) {
+        await releaseSmsSend(supabaseAdmin, { phone, ipHash })
         throw createError({
             statusCode: 500,
             message: '短信发送失败，请稍后重试'

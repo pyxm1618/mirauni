@@ -2,12 +2,46 @@
  * 认证相关的组合式函数
  */
 import { useAuthStore } from '~/stores/auth'
+import { resolveAuthRedirect } from '~/utils/auth-redirect'
 
 export function useAuth() {
     const supabase = useSupabaseClient()
     const authStore = useAuthStore()
     const router = useRouter()
     const route = useRoute()
+    const runtimeConfig = useRuntimeConfig()
+
+    /**
+     * R1-01A / #19: one validated redirect path for every login method.
+     */
+    async function applyPostLoginRedirect(): Promise<void> {
+        const redirect = route.query.redirect
+        const fromPlan = route.query.from === 'plan'
+
+        if (redirect === undefined || redirect === null || redirect === '') {
+            await router.push('/')
+            return
+        }
+
+        const target = resolveAuthRedirect(redirect, {
+            fromPlan,
+            siteUrl: runtimeConfig.public.siteUrl as string | undefined,
+            isDev: process.dev
+        })
+
+        if (!target) {
+            console.warn('[useAuth] Rejected unsafe redirect target:', redirect)
+            await router.push('/')
+            return
+        }
+
+        if (target.kind === 'external') {
+            window.location.href = target.url
+            return
+        }
+
+        await router.push(target.path)
+    }
 
     const isAuthenticated = computed(() => authStore.isAuthenticated)
     const user = computed(() => authStore.user)
@@ -63,24 +97,7 @@ export function useAuth() {
                 return response
             }
 
-            // 跳转逻辑
-            const redirect = route.query.redirect as string
-            const fromPlan = route.query.from === 'plan'
-
-            if (fromPlan && redirect) {
-                // 来自钱途的登录请求，安全降级：直接跳转，不传任何 bearer token
-                try {
-                    const targetUrl = new URL(decodeURIComponent(redirect))
-                    window.location.href = targetUrl.origin
-                    return response
-                } catch (e) {
-                    console.error('[useAuth] Invalid redirect URL:', e)
-                }
-            }
-
-            // 默认跳转
-            await router.push(redirect || '/')
-
+            await applyPostLoginRedirect()
             return response
         }
 
@@ -152,21 +169,7 @@ export function useAuth() {
             // 更新 store
             authStore.setUser(response.user)
 
-            // 跳转逻辑
-            const redirect = route.query.redirect as string
-            const fromPlan = route.query.from === 'plan'
-
-            if (fromPlan && redirect) {
-                try {
-                    const targetUrl = new URL(decodeURIComponent(redirect))
-                    window.location.href = targetUrl.origin
-                    return response
-                } catch (e) {
-                    console.error('[useAuth] Invalid redirect URL:', e)
-                }
-            }
-
-            await router.push(redirect || '/')
+            await applyPostLoginRedirect()
             return response
         }
 

@@ -93,7 +93,8 @@ mirauni-frontend/server/api/**     Supabase
 | `messages` | 站内信消息，接入 Realtime |
 | `articles` | 学院文章 |
 | `orders` | 充值订单 |
-| `sms_codes` | 手机验证码 |
+| `sms_codes` | 手机验证码；R1-01A 起含 `verify_attempts` / `locked_until`，并由数据库 RPC 原子消费 |
+| `auth_rate_limits` | R1-01A：跨实例持久化的验证码校验与短信发送限流计数（仅 service_role/RPC 可访问） |
 | `events` | 自建埋点事件，IP 以 HMAC hash 脱敏 |
 | `seo_url_push_queue` | 百度 URL 推送队列表，记录待推送的页面 URL 与状态 |
 
@@ -148,6 +149,7 @@ mirauni-frontend/server/api/**     Supabase
 - 解锁扣费通过 `unlock_user_contact` RPC 做并发防重和事务扣费。
 - `orders`、`unlocks`、`sms_codes`、`events` 均应由服务端或 Service Role 管控。
 - `IP_HASH_SECRET`、`JWT_SECRET`、`SUPABASE_SERVICE_KEY`、微信支付密钥不得暴露到客户端。
+- R1-01A 认证限流：验证码校验/消费走 `verify_sms_code` RPC，短信发送走 `reserve_sms_send` / `release_sms_send` RPC；计数在 PostgreSQL 中，进程重启不丢失。微信回调已不再通过 URL 下发 session；`/api/auth/bind-phone` 为已下线遗留入口，固定返回 410。
 
 ## 6. 环境变量
 

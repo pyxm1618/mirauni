@@ -148,33 +148,3 @@ export async function sendTencentSms({ phone, code }: SendSmsParams): Promise<bo
 function hmacSha256(key: string | Buffer, data: string): Buffer {
     return crypto.createHmac('sha256', key).update(data).digest()
 }
-
-/**
- * 检查发送频率限制
- * 返回 true 表示可以发送，false 表示需要等待
- */
-export async function checkSmsRateLimit(phone: string, supabase: any): Promise<{ canSend: boolean; waitSeconds?: number }> {
-    // 查询最近一次发送记录
-    const { data } = await supabase
-        .from('sms_codes')
-        .select('created_at')
-        .eq('phone', phone)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .single()
-
-    if (!data) {
-        return { canSend: true }
-    }
-
-    const lastSendTime = new Date(data.created_at).getTime()
-    const now = Date.now()
-    const elapsed = Math.floor((now - lastSendTime) / 1000)
-    const waitTime = 60 // 60秒限制
-
-    if (elapsed < waitTime) {
-        return { canSend: false, waitSeconds: waitTime - elapsed }
-    }
-
-    return { canSend: true }
-}
