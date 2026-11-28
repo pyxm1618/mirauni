@@ -2,9 +2,9 @@ import crypto from 'crypto'
 import { serverSupabaseServiceRole } from '#supabase/server'
 import { sendTencentSms } from '~/server/utils/tencent-sms'
 import {
-    activateSmsCodeDelivery,
     getTrustedClientIp,
     hashRateLimitIp,
+    publishSmsCodeDelivery,
     reserveSmsSend
 } from '~/server/utils/auth-rate-limit'
 
@@ -33,8 +33,8 @@ export default defineEventHandler(async (event) => {
     const code = crypto.randomInt(100000, 1000000).toString()
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
 
-    // Delivery state is written first: a code without an active delivery record
-    // can never authenticate. Legacy rows without delivery state remain valid.
+    // A pending code lives only in the delivery table. It is invisible to both
+    // the old and new authentication readers until the exact publish step.
     const { error: deliveryError } = await supabaseAdmin
         .from('sms_code_delivery')
         .upsert({
@@ -43,32 +43,11 @@ export default defineEventHandler(async (event) => {
             expires_at: expiresAt,
             status: 'pending'
         }, {
-            onConflict: 'phone,code,expires_at'
+            onConflict: 'phone'
         })
 
     if (deliveryError) {
         console.error('创建验证码发送状态失败:', deliveryError)
-        throw createError({
-            statusCode: 500,
-            message: '发送验证码失败，请稍后重试'
-        })
-    }
-
-    const { error: saveError } = await supabaseAdmin
-        .from('sms_codes')
-        .upsert({
-            phone,
-            code,
-            expires_at: expiresAt,
-            created_at: new Date().toISOString()
-        }, {
-            onConflict: 'phone'
-        })
-
-    if (saveError) {
-        // Conservative: reservation stays consumed. No rollback that could
-        // incorrectly credit another concurrent request.
-        console.error('保存验证码失败:', saveError)
         throw createError({
             statusCode: 500,
             message: '发送验证码失败，请稍后重试'
@@ -88,17 +67,17 @@ export default defineEventHandler(async (event) => {
     const sent = await sendTencentSms({ phone, code })
 
     if (!sent) {
-        // Leave the delivery state pending. Never delete or reactivate a code
-        // on a failed/timeout path, and never touch another request's code.
+        // Leave the pending row in place. A later send replaces it by phone;
+        // a delayed failure can never delete another request's code.
         throw createError({
             statusCode: 500,
             message: '短信发送失败，请稍后重试'
         })
     }
 
-    // Activation is exact-match only: a delayed success cannot reactivate a
-    // code that has since been replaced by a newer send.
-    await activateSmsCodeDelivery(supabaseAdmin, { phone, code, expiresAt })
+    // Exact atomic publish: false means this request was superseded or
+    // consumed. Never report success for an unactivated code.
+    await publishSmsCodeDelivery(supabaseAdmin, { phone, code, expiresAt })
 
     return {
         success: true,

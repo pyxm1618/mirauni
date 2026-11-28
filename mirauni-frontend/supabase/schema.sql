@@ -360,51 +360,23 @@ ALTER TABLE public.auth_rate_limits ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.auth_rate_limits FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.auth_rate_limits TO service_role;
 
-CREATE OR REPLACE FUNCTION public.greatest_coalesce_timestamptz(a timestamptz, b timestamptz)
-RETURNS timestamptz LANGUAGE sql IMMUTABLE AS $$ SELECT GREATEST(COALESCE(a, b), COALESCE(b, a)) $$;
-
-DO $$
-BEGIN
-  IF EXISTS (
-    SELECT 1 FROM information_schema.columns
-     WHERE table_schema = 'public' AND table_name = 'sms_codes' AND column_name = 'verify_attempts'
-  ) THEN
-    INSERT INTO public.auth_rate_limits (key, attempts, window_started_at, locked_until, updated_at)
-    SELECT 'verify_phone:' || phone,
-           verify_attempts,
-           COALESCE(created_at, now()),
-           locked_until,
-           now()
-      FROM public.sms_codes
-     WHERE verify_attempts > 0 OR locked_until IS NOT NULL
-    ON CONFLICT (key) DO UPDATE
-       SET attempts = GREATEST(public.auth_rate_limits.attempts, EXCLUDED.attempts),
-           window_started_at = LEAST(public.auth_rate_limits.window_started_at, EXCLUDED.window_started_at),
-           locked_until = public.greatest_coalesce_timestamptz(public.auth_rate_limits.locked_until, EXCLUDED.locked_until),
-           updated_at = now();
-
-    ALTER TABLE public.sms_codes DROP COLUMN IF EXISTS verify_attempts;
-    ALTER TABLE public.sms_codes DROP COLUMN IF EXISTS locked_until;
-  END IF;
-END $$;
-
--- Delivery state for the exact code currently stored in sms_codes.
--- Default 'active' keeps the previously deployed application working until the
--- new application version is released.
-CREATE TABLE IF NOT EXISTS public.sms_code_delivery (
-  phone text NOT NULL,
+-- R1-01A final delivery state. Pending codes live only here until exact publish.
+CREATE TABLE public.sms_code_delivery (
+  phone text PRIMARY KEY,
   code text NOT NULL,
   expires_at timestamptz NOT NULL,
-  status text NOT NULL DEFAULT 'active' CHECK (status IN ('pending', 'active')),
-  created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (phone, code, expires_at)
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active')),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 ALTER TABLE public.sms_code_delivery ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.sms_code_delivery FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.sms_code_delivery TO service_role;
 
-CREATE OR REPLACE FUNCTION public.activate_sms_code_delivery(
+-- Atomically publish the exact pending code to sms_codes. Returns false when
+-- the delivery is missing, no longer current, or not pending. Never reports a
+-- false success for a superseded or already-consumed request.
+CREATE OR REPLACE FUNCTION public.publish_sms_code_delivery(
   p_phone text,
   p_code text,
   p_expires_at timestamptz
@@ -414,18 +386,35 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE v_updated integer;
+DECLARE
+  v_delivery public.sms_code_delivery%ROWTYPE;
 BEGIN
-  UPDATE public.sms_code_delivery
-     SET status = 'active'
-   WHERE phone = p_phone AND code = p_code AND expires_at = p_expires_at AND status = 'pending';
-  GET DIAGNOSTICS v_updated = ROW_COUNT;
-  RETURN true; -- legacy rows without delivery state remain valid
+  SELECT * INTO v_delivery
+    FROM public.sms_code_delivery
+   WHERE phone = p_phone
+   FOR UPDATE;
+
+  IF v_delivery.phone IS NULL
+     OR v_delivery.code IS DISTINCT FROM p_code
+     OR v_delivery.expires_at IS DISTINCT FROM p_expires_at
+     OR v_delivery.status <> 'pending' THEN
+    RETURN false;
+  END IF;
+
+  INSERT INTO public.sms_codes (phone, code, expires_at, created_at)
+  VALUES (p_phone, p_code, p_expires_at, now())
+  ON CONFLICT (phone) DO UPDATE
+    SET code = EXCLUDED.code,
+        expires_at = EXCLUDED.expires_at,
+        created_at = EXCLUDED.created_at;
+
+  DELETE FROM public.sms_code_delivery WHERE phone = p_phone;
+  RETURN true;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.activate_sms_code_delivery(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.activate_sms_code_delivery(text, text, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION public.publish_sms_code_delivery(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.publish_sms_code_delivery(text, text, timestamptz) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.verify_sms_code(
   p_phone text,
@@ -450,7 +439,6 @@ DECLARE
   v_union public.auth_rate_limits%ROWTYPE;
   v_ip public.auth_rate_limits%ROWTYPE;
   v_code public.sms_codes%ROWTYPE;
-  v_delivery_status text;
   v_phone_attempts integer;
   v_union_attempts integer;
   v_ip_attempts integer;
@@ -462,25 +450,8 @@ BEGIN
   SELECT * INTO v_union FROM public.auth_rate_limits WHERE key = v_union_key FOR UPDATE;
   SELECT * INTO v_ip FROM public.auth_rate_limits WHERE key = v_ip_key FOR UPDATE;
 
-  IF v_phone.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
-    UPDATE public.auth_rate_limits
-       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
-     WHERE key = v_phone_key
-     RETURNING * INTO v_phone;
-  END IF;
-  IF v_union.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
-    UPDATE public.auth_rate_limits
-       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
-     WHERE key = v_union_key
-     RETURNING * INTO v_union;
-  END IF;
-  IF v_ip.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
-    UPDATE public.auth_rate_limits
-       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
-     WHERE key = v_ip_key
-     RETURNING * INTO v_ip;
-  END IF;
-
+  -- M-01: active locks win over window expiry. Only after proving no lock is
+  -- live may an expired lock/window restore the attempt budget.
   IF v_phone.locked_until IS NOT NULL AND v_phone.locked_until > p_now THEN
     RETURN QUERY SELECT false, 'locked'; RETURN;
   END IF;
@@ -489,6 +460,25 @@ BEGIN
   END IF;
   IF v_ip.locked_until IS NOT NULL AND v_ip.locked_until > p_now THEN
     RETURN QUERY SELECT false, 'locked'; RETURN;
+  END IF;
+
+  IF v_phone.locked_until IS NOT NULL
+     OR v_phone.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
+    UPDATE public.auth_rate_limits
+       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
+     WHERE key = v_phone_key RETURNING * INTO v_phone;
+  END IF;
+  IF v_union.locked_until IS NOT NULL
+     OR v_union.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
+    UPDATE public.auth_rate_limits
+       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
+     WHERE key = v_union_key RETURNING * INTO v_union;
+  END IF;
+  IF v_ip.locked_until IS NOT NULL
+     OR v_ip.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
+    UPDATE public.auth_rate_limits
+       SET attempts = 0, window_started_at = p_now, locked_until = NULL, updated_at = p_now
+     WHERE key = v_ip_key RETURNING * INTO v_ip;
   END IF;
 
   SELECT * INTO v_code FROM public.sms_codes WHERE phone = p_phone FOR UPDATE;
@@ -521,11 +511,10 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT status INTO v_delivery_status
-    FROM public.sms_code_delivery
-   WHERE phone = p_phone AND code = p_code AND expires_at = v_code.expires_at;
-
-  IF v_delivery_status = 'pending' THEN
+  IF EXISTS (
+    SELECT 1 FROM public.sms_code_delivery
+     WHERE phone = p_phone AND code = p_code AND expires_at = v_code.expires_at AND status = 'pending'
+  ) THEN
     RETURN QUERY SELECT false, 'invalid';
     RETURN;
   END IF;

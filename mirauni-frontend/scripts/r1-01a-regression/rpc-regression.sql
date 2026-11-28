@@ -38,6 +38,50 @@ BEGIN
   RAISE NOTICE 'PASS D-02: expired lock resets phone window to one used attempt';
 END $$;
 
+\echo '=== M-01: live lock wins over window-end reset (phone/union/IP) ==='
+TRUNCATE public.sms_codes, public.auth_rate_limits, public.sms_code_delivery;
+
+INSERT INTO public.sms_codes (phone, code, expires_at) VALUES ('13900000021', '212121', now() + interval '20 minutes');
+INSERT INTO public.auth_rate_limits (key, attempts, window_started_at, locked_until, updated_at)
+VALUES ('verify_phone:13900000021', 4, now() - interval '299 seconds', NULL, now() - interval '299 seconds');
+DO $$
+DECLARE v record;
+BEGIN
+  SELECT * INTO v FROM public.verify_sms_code('13900000021','000000','ip-w1',true,now(),5,15,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 phone setup did not lock'; END IF;
+  SELECT * INTO v FROM public.verify_sms_code('13900000021','000000','ip-w1',true,now()+interval '2 seconds',5,15,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 phone live lock cleared by window end'; END IF;
+  RAISE NOTICE 'PASS M-01 phone lock priority';
+END $$;
+
+TRUNCATE public.sms_codes, public.auth_rate_limits, public.sms_code_delivery;
+INSERT INTO public.sms_codes (phone, code, expires_at) VALUES ('13900000022', '222222', now() + interval '20 minutes');
+INSERT INTO public.auth_rate_limits (key, attempts, window_started_at, locked_until, updated_at)
+VALUES ('verify_code:13900000022:ip-w2', 4, now() - interval '299 seconds', NULL, now() - interval '299 seconds');
+DO $$
+DECLARE v record;
+BEGIN
+  SELECT * INTO v FROM public.verify_sms_code('13900000022','000000','ip-w2',true,now(),5,15,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 union setup did not lock'; END IF;
+  SELECT * INTO v FROM public.verify_sms_code('13900000022','000000','ip-w2',true,now()+interval '2 seconds',5,15,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 union live lock cleared by window end'; END IF;
+  RAISE NOTICE 'PASS M-01 union lock priority';
+END $$;
+
+TRUNCATE public.sms_codes, public.auth_rate_limits, public.sms_code_delivery;
+INSERT INTO public.sms_codes (phone, code, expires_at) VALUES ('13900000023', '232323', now() + interval '20 minutes');
+INSERT INTO public.auth_rate_limits (key, attempts, window_started_at, locked_until, updated_at)
+VALUES ('verify_ip:ip-w3', 4, now() - interval '299 seconds', NULL, now() - interval '299 seconds');
+DO $$
+DECLARE v record;
+BEGIN
+  SELECT * INTO v FROM public.verify_sms_code('13900000023','000000','ip-w3',true,now(),5,5,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 IP setup did not lock'; END IF;
+  SELECT * INTO v FROM public.verify_sms_code('13900000023','000000','ip-w3',true,now()+interval '2 seconds',5,5,300);
+  IF v.reason <> 'locked' THEN RAISE EXCEPTION 'M-01 IP live lock cleared by window end'; END IF;
+  RAISE NOTICE 'PASS M-01 IP lock priority';
+END $$;
+
 \echo '=== Shared IP isolation plus expired/one-time code ==='
 TRUNCATE public.sms_codes, public.auth_rate_limits, public.sms_code_delivery;
 INSERT INTO public.sms_codes (phone, code, expires_at) VALUES ('13900000003', '444444', now() + interval '10 minutes');
@@ -73,25 +117,44 @@ BEGIN
   RAISE NOTICE 'PASS shared IP isolation, expiry and one-time consumption';
 END $$;
 
-\echo '=== D-04: pending delivery cannot authenticate until activated exactly ==='
+\echo '=== D-04: pending exists only in delivery; publish is exact and truthful ==='
 TRUNCATE public.sms_codes, public.auth_rate_limits, public.sms_code_delivery;
-INSERT INTO public.sms_codes (phone, code, expires_at) VALUES ('13900000007', '888888', now() + interval '10 minutes');
-INSERT INTO public.sms_code_delivery (phone, code, expires_at, status) VALUES ('13900000007', '888888', (SELECT expires_at FROM public.sms_codes WHERE phone='13900000007'), 'pending');
+INSERT INTO public.sms_code_delivery (phone, code, expires_at, status)
+VALUES ('13900000007', '888888', now() + interval '10 minutes', 'pending');
 
 DO $$
-DECLARE v record; n integer; exp timestamptz;
+DECLARE v record; n integer; exp timestamptz; published boolean;
 BEGIN
+  -- Pending is absent from sms_codes, so both old and new readers cannot see it.
+  SELECT count(*) INTO n FROM public.sms_codes WHERE phone='13900000007';
+  IF n <> 0 THEN RAISE EXCEPTION 'pending code leaked into sms_codes'; END IF;
   SELECT * INTO v FROM public.verify_sms_code('13900000007','888888','ip-D',true,now());
   IF v.ok THEN RAISE EXCEPTION 'pending delivery must not authenticate'; END IF;
 
-  SELECT expires_at INTO exp FROM public.sms_codes WHERE phone='13900000007';
-  PERFORM public.activate_sms_code_delivery('13900000007','888888',exp);
-  SELECT * INTO v FROM public.verify_sms_code('13900000007','888888','ip-D',true,now());
-  IF NOT v.ok THEN RAISE EXCEPTION 'activated delivery should authenticate'; END IF;
+  SELECT expires_at INTO exp FROM public.sms_code_delivery WHERE phone='13900000007';
+  published := public.publish_sms_code_delivery('13900000007','888888',exp);
+  IF NOT published THEN RAISE EXCEPTION 'current pending code should publish'; END IF;
+  IF public.publish_sms_code_delivery('13900000007','888888',exp) THEN
+    RAISE EXCEPTION 'duplicate publish must return false';
+  END IF;
 
+  SELECT * INTO v FROM public.verify_sms_code('13900000007','888888','ip-D',true,now());
+  IF NOT v.ok THEN RAISE EXCEPTION 'published code should authenticate'; END IF;
   SELECT count(*) INTO n FROM public.sms_code_delivery WHERE phone='13900000007';
-  IF n <> 0 THEN RAISE EXCEPTION 'delivery row not consumed with code'; END IF;
-  RAISE NOTICE 'PASS D-04: pending code rejected, exact activation enables one-time use';
+  IF n <> 0 THEN RAISE EXCEPTION 'delivery row not consumed with publish'; END IF;
+
+  -- Delayed success of a replaced request must not publish the new code.
+  INSERT INTO public.sms_code_delivery (phone, code, expires_at, status)
+  VALUES ('13900000008', '999999', now() + interval '10 minutes', 'pending');
+  UPDATE public.sms_code_delivery
+     SET code='101010', expires_at=now() + interval '11 minutes'
+   WHERE phone='13900000008';
+  IF public.publish_sms_code_delivery('13900000008','999999',now() + interval '10 minutes') THEN
+    RAISE EXCEPTION 'superseded publish must return false';
+  END IF;
+  SELECT count(*) INTO n FROM public.sms_codes WHERE phone='13900000008';
+  IF n <> 0 THEN RAISE EXCEPTION 'superseded publish wrote a code'; END IF;
+  RAISE NOTICE 'PASS D-04: pending isolated, exact publish truthful, superseded publish rejected';
 END $$;
 
 \echo '=== Privilege boundary ==='
@@ -111,8 +174,8 @@ BEGIN
     EXCEPTION WHEN insufficient_privilege THEN NULL;
     END;
     BEGIN
-      PERFORM public.activate_sms_code_delivery('13900000001','111111',now());
-      RAISE EXCEPTION '% must not activate delivery', v_role;
+      PERFORM public.publish_sms_code_delivery('13900000001','111111',now());
+      RAISE EXCEPTION '% must not publish delivery', v_role;
     EXCEPTION WHEN insufficient_privilege THEN NULL;
     END;
     BEGIN

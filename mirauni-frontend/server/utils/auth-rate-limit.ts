@@ -22,7 +22,7 @@ function firstRow(data: any): any {
   return data ?? null
 }
 
-function normalizeIp(value: unknown): string | null {
+export function normalizeRateLimitIp(value: unknown): string | null {
   if (typeof value !== 'string') return null
   let candidate = value.trim()
   if (!candidate) return null
@@ -40,7 +40,14 @@ function normalizeIp(value: unknown): string | null {
   if (version === 6) {
     // WHATWG URL canonicalizes equivalent IPv6 spellings and IPv4-mapped forms.
     try {
-      return new URL(`http://[${candidate}]/`).hostname.slice(1, -1).toLowerCase()
+      const normalized = new URL(`http://[${candidate}]/`).hostname.slice(1, -1).toLowerCase()
+      const mapped = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+      if (mapped) {
+        const high = Number.parseInt(mapped[1], 16)
+        const low = Number.parseInt(mapped[2], 16)
+        return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.')
+      }
+      return normalized
     } catch {
       return null
     }
@@ -65,12 +72,12 @@ export function getTrustedClientIp(event: any): string {
       firstHop(headers['x-vercel-forwarded-for']),
       headers['x-real-ip']
     ]) {
-      const ip = normalizeIp(candidate)
+      const ip = normalizeRateLimitIp(candidate)
       if (ip) return ip
     }
   }
 
-  return normalizeIp(getRequestIP(event)) || '0.0.0.0'
+  return normalizeRateLimitIp(getRequestIP(event)) || '0.0.0.0'
 }
 
 /** IP only leaves the server as an HMAC digest, never as a rate-limit key in clear text. */
@@ -136,18 +143,18 @@ export async function reserveSmsSend(
   return { allowed: row.allowed, wait_seconds: row.wait_seconds ?? null }
 }
 
-export async function activateSmsCodeDelivery(
+export async function publishSmsCodeDelivery(
   supabase: SupabaseLike,
   params: { phone: string; code: string; expiresAt: string }
 ): Promise<void> {
-  const { data, error } = await supabase.rpc('activate_sms_code_delivery', {
+  const { data, error } = await supabase.rpc('publish_sms_code_delivery', {
     p_phone: params.phone,
     p_code: params.code,
     p_expires_at: params.expiresAt
   })
 
   if (error || data !== true) {
-    console.error('[AUTH] activate_sms_code_delivery RPC failed:', error ?? data)
+    console.error('[AUTH] publish_sms_code_delivery RPC failed:', error ?? data)
     throw createError({ statusCode: 500, message: '验证码状态更新失败，请稍后重试' })
   }
 }

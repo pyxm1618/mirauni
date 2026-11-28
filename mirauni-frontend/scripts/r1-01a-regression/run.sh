@@ -43,7 +43,8 @@ for f in \
   20260911030442_project_square_curated_v1.sql \
   20261110_task_templates_enable_rls.sql \
   20261128140000_auth_sms_abuse_containment.sql \
-  20261128150000_auth_containment_postaudit.sql; do
+  20261128150000_auth_containment_postaudit.sql \
+  20261128160000_auth_micro_remediation.sql; do
   pq -q -f "$MIGRATIONS/$f"
 done
 
@@ -96,6 +97,9 @@ echo "PASS restart persistence: verification lock and SMS cooldown retained"
 echo "== redirect boundary =="
 cd "$FRONTEND"
 npx --no-install tsx "$HERE/redirect-regression.ts"
+
+echo "== IP normalization =="
+npx --no-install tsx "$HERE/ip-normalization-regression.ts"
 
 if [ -n "${MIRAUNI_BASE_URL:-}" ]; then
   echo "== app runtime: bind-phone fixed rejection =="
