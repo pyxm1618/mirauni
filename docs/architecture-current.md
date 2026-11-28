@@ -93,8 +93,9 @@ mirauni-frontend/server/api/**     Supabase
 | `messages` | 站内信消息，接入 Realtime |
 | `articles` | 学院文章 |
 | `orders` | 充值订单 |
-| `sms_codes` | 手机验证码；R1-01A 起含 `verify_attempts` / `locked_until`，并由数据库 RPC 原子消费 |
-| `auth_rate_limits` | R1-01A：跨实例持久化的验证码校验与短信发送限流计数（仅 service_role/RPC 可访问） |
+| `sms_codes` | 手机验证码本体；由数据库 RPC 原子消费 |
+| `auth_rate_limits` | R1-01A：跨实例持久化的手机号、联合、IP 验证码/短信限流计数，采用显式窗口；仅 service_role/RPC 可访问 |
+| `sms_code_delivery` | R1-01A 后审计：精确验证码的待发送/已激活状态；未确认发送的验证码不可认证 |
 | `events` | 自建埋点事件，IP 以 HMAC hash 脱敏 |
 | `seo_url_push_queue` | 百度 URL 推送队列表，记录待推送的页面 URL 与状态 |
 
@@ -149,7 +150,7 @@ mirauni-frontend/server/api/**     Supabase
 - 解锁扣费通过 `unlock_user_contact` RPC 做并发防重和事务扣费。
 - `orders`、`unlocks`、`sms_codes`、`events` 均应由服务端或 Service Role 管控。
 - `IP_HASH_SECRET`、`JWT_SECRET`、`SUPABASE_SERVICE_KEY`、微信支付密钥不得暴露到客户端。
-- R1-01A 认证限流：验证码校验/消费走 `verify_sms_code` RPC，手机号/挑战维度由 `sms_codes.verify_attempts` 与 `locked_until` 承担；短信发送走 `reserve_sms_send` RPC，预留计数保守消耗、不提供按手机号/IP 的通用回退。计数在 PostgreSQL 中，进程重启不丢失；成功消费不会清除共享 IP 计数。微信回调已不再通过 URL 下发 session；`/api/auth/bind-phone` 为已下线遗留入口，固定返回 410。
+- R1-01A 认证限流：验证码校验/消费走 `verify_sms_code` RPC，手机号/联合/IP 三个维度均在 `auth_rate_limits` 中采用显式窗口；短信发送走 `reserve_sms_send` RPC，预留计数保守消耗、不提供通用回退。新发送的验证码先写入 `sms_code_delivery` 的 `pending` 状态，短信成功后再由 `activate_sms_code_delivery` 精确激活；无交付记录的旧数据仍可用，保证迁移后旧应用短暂兼容。IP 仅在 Vercel 运行环境采信平台代理头，直连 Node/Nitro 使用 socket IP，IPv6 统一规范化。微信回调已不再通过 URL 下发 session；`/api/auth/bind-phone` 为已下线遗留入口，固定返回 410。
 
 ## 6. 环境变量
 

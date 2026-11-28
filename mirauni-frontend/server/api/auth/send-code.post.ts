@@ -2,6 +2,7 @@ import crypto from 'crypto'
 import { serverSupabaseServiceRole } from '#supabase/server'
 import { sendTencentSms } from '~/server/utils/tencent-sms'
 import {
+    activateSmsCodeDelivery,
     getTrustedClientIp,
     hashRateLimitIp,
     reserveSmsSend
@@ -32,8 +33,27 @@ export default defineEventHandler(async (event) => {
     const code = crypto.randomInt(100000, 1000000).toString()
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
 
-    // Do NOT reset verify_attempts / locked_until on resend: the independent
-    // phone/challenge protection must survive a new code request.
+    // Delivery state is written first: a code without an active delivery record
+    // can never authenticate. Legacy rows without delivery state remain valid.
+    const { error: deliveryError } = await supabaseAdmin
+        .from('sms_code_delivery')
+        .upsert({
+            phone,
+            code,
+            expires_at: expiresAt,
+            status: 'pending'
+        }, {
+            onConflict: 'phone,code,expires_at'
+        })
+
+    if (deliveryError) {
+        console.error('创建验证码发送状态失败:', deliveryError)
+        throw createError({
+            statusCode: 500,
+            message: '发送验证码失败，请稍后重试'
+        })
+    }
+
     const { error: saveError } = await supabaseAdmin
         .from('sms_codes')
         .upsert({
@@ -67,19 +87,18 @@ export default defineEventHandler(async (event) => {
     // Isolated tests mock SMS; no real phone number is contacted here.
     const sent = await sendTencentSms({ phone, code })
 
-    if (!sent && !process.dev) {
-        // Invalidate only this exact code, never another concurrent send's code.
-        await supabaseAdmin
-            .from('sms_codes')
-            .delete()
-            .eq('phone', phone)
-            .eq('code', code)
-            .eq('expires_at', expiresAt)
+    if (!sent) {
+        // Leave the delivery state pending. Never delete or reactivate a code
+        // on a failed/timeout path, and never touch another request's code.
         throw createError({
             statusCode: 500,
             message: '短信发送失败，请稍后重试'
         })
     }
+
+    // Activation is exact-match only: a delayed success cannot reactivate a
+    // code that has since been replaced by a newer send.
+    await activateSmsCodeDelivery(supabaseAdmin, { phone, code, expiresAt })
 
     return {
         success: true,

@@ -42,7 +42,8 @@ for f in \
   20260910090644_targeted_closeout_fixes_20260910.sql \
   20260911030442_project_square_curated_v1.sql \
   20261110_task_templates_enable_rls.sql \
-  20261128140000_auth_sms_abuse_containment.sql; do
+  20261128140000_auth_sms_abuse_containment.sql \
+  20261128150000_auth_containment_postaudit.sql; do
   pq -q -f "$MIGRATIONS/$f"
 done
 
@@ -109,6 +110,15 @@ if [ -n "${MIRAUNI_BASE_URL:-}" ]; then
 
   echo "== app runtime: URL session injection rejection =="
   MIRAUNI_BASE_URL="$MIRAUNI_BASE_URL" python3 "$HERE/wechat-session-regression.py"
+
+  if [ -n "${SUPABASE_DB_URL:-}" ] && [ -n "${SUPABASE_API_URL:-}" ] && [ -n "${SUPABASE_SERVICE_KEY:-}" ]; then
+    echo "== post-audit API runtime checks =="
+    MIRAUNI_BASE_URL="$MIRAUNI_BASE_URL" SUPABASE_DB_URL="$SUPABASE_DB_URL" \
+      SUPABASE_API_URL="$SUPABASE_API_URL" SUPABASE_SERVICE_KEY="$SUPABASE_SERVICE_KEY" \
+      "$HERE/api-runtime-regression.sh"
+  else
+    echo "SKIP post-audit API runtime checks: set SUPABASE_DB_URL/SUPABASE_API_URL/SUPABASE_SERVICE_KEY"
+  fi
 else
   echo "SKIP app runtime checks: set MIRAUNI_BASE_URL to a running local build to include them"
 fi

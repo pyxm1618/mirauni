@@ -35,25 +35,42 @@ function normalizeIp(value: unknown): string | null {
     candidate = candidate.split(':')[0]
   }
 
-  return isIP(candidate) ? candidate : null
+  const version = isIP(candidate)
+  if (version === 4) return candidate
+  if (version === 6) {
+    // WHATWG URL canonicalizes equivalent IPv6 spellings and IPv4-mapped forms.
+    try {
+      return new URL(`http://[${candidate}]/`).hostname.slice(1, -1).toLowerCase()
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 /**
- * Production runs behind Vercel. Prefer the platform-provided x-real-ip, then
- * the leftmost x-forwarded-for hop, then the socket IP. Malformed or absent
- * values collapse to a single sentinel instead of a client-chosen bucket.
+ * Vercel overwrites x-forwarded-for (and sets x-real-ip identically) from the
+ * TCP connection, so those headers are only trusted when running on Vercel.
+ * Direct Node/Nitro connections use the socket IP and ignore client headers.
  */
 export function getTrustedClientIp(event: any): string {
-  const headers = getHeaders(event)
-  const forwarded = typeof headers['x-forwarded-for'] === 'string'
-    ? headers['x-forwarded-for'].split(',')[0]
-    : null
+  const onVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV)
+  if (onVercel) {
+    const headers = getHeaders(event)
+    const firstHop = (value: unknown): string | null =>
+      typeof value === 'string' ? value.split(',')[0].trim() : null
 
-  for (const candidate of [headers['x-real-ip'], forwarded, getRequestIP(event)]) {
-    const ip = normalizeIp(candidate)
-    if (ip) return ip
+    for (const candidate of [
+      firstHop(headers['x-forwarded-for']),
+      firstHop(headers['x-vercel-forwarded-for']),
+      headers['x-real-ip']
+    ]) {
+      const ip = normalizeIp(candidate)
+      if (ip) return ip
+    }
   }
-  return '0.0.0.0'
+
+  return normalizeIp(getRequestIP(event)) || '0.0.0.0'
 }
 
 /** IP only leaves the server as an HMAC digest, never as a rate-limit key in clear text. */
@@ -117,4 +134,20 @@ export async function reserveSmsSend(
   }
 
   return { allowed: row.allowed, wait_seconds: row.wait_seconds ?? null }
+}
+
+export async function activateSmsCodeDelivery(
+  supabase: SupabaseLike,
+  params: { phone: string; code: string; expiresAt: string }
+): Promise<void> {
+  const { data, error } = await supabase.rpc('activate_sms_code_delivery', {
+    p_phone: params.phone,
+    p_code: params.code,
+    p_expires_at: params.expiresAt
+  })
+
+  if (error || data !== true) {
+    console.error('[AUTH] activate_sms_code_delivery RPC failed:', error ?? data)
+    throw createError({ statusCode: 500, message: '验证码状态更新失败，请稍后重试' })
+  }
 }
