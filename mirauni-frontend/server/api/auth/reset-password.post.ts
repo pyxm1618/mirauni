@@ -4,9 +4,8 @@
  * Body: { phone: string, code: string, newPassword: string }
  */
 import { serverSupabaseServiceRole } from '#supabase/server'
-import { getRequestIP } from 'h3'
 import { hashPassword } from '../../utils/password'
-import { hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
+import { getTrustedClientIp, hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone, code, newPassword } = await readBody(event)
@@ -28,8 +27,7 @@ export default defineEventHandler(async (event) => {
     const supabaseAdmin = serverSupabaseServiceRole(event)
 
     // 1. 原子校验并消费验证码，错误计数持久化在数据库中。
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
-    const ipHash = hashRateLimitIp(ip)
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
 
     // 开发模式支持万能验证码
     const isDevMasterCode = process.dev && code === '888888'

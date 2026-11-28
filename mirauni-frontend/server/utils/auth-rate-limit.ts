@@ -1,4 +1,6 @@
 import crypto from 'crypto'
+import { isIP } from 'node:net'
+import { getHeaders, getRequestIP } from 'h3'
 
 // supabase-js rpc() returns a thenable PostgREST builder, not a plain Promise.
 type SupabaseLike = {
@@ -18,6 +20,40 @@ export interface SmsSendReservation {
 function firstRow(data: any): any {
   if (Array.isArray(data)) return data[0] ?? null
   return data ?? null
+}
+
+function normalizeIp(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  let candidate = value.trim()
+  if (!candidate) return null
+
+  if (candidate.startsWith('[')) {
+    const end = candidate.indexOf(']')
+    if (end === -1) return null
+    candidate = candidate.slice(1, end)
+  } else if (candidate.includes(':') && candidate.split(':').length === 2) {
+    candidate = candidate.split(':')[0]
+  }
+
+  return isIP(candidate) ? candidate : null
+}
+
+/**
+ * Production runs behind Vercel. Prefer the platform-provided x-real-ip, then
+ * the leftmost x-forwarded-for hop, then the socket IP. Malformed or absent
+ * values collapse to a single sentinel instead of a client-chosen bucket.
+ */
+export function getTrustedClientIp(event: any): string {
+  const headers = getHeaders(event)
+  const forwarded = typeof headers['x-forwarded-for'] === 'string'
+    ? headers['x-forwarded-for'].split(',')[0]
+    : null
+
+  for (const candidate of [headers['x-real-ip'], forwarded, getRequestIP(event)]) {
+    const ip = normalizeIp(candidate)
+    if (ip) return ip
+  }
+  return '0.0.0.0'
 }
 
 /** IP only leaves the server as an HMAC digest, never as a rate-limit key in clear text. */
@@ -81,18 +117,4 @@ export async function reserveSmsSend(
   }
 
   return { allowed: row.allowed, wait_seconds: row.wait_seconds ?? null }
-}
-
-export async function releaseSmsSend(
-  supabase: SupabaseLike,
-  params: { phone: string; ipHash: string }
-): Promise<void> {
-  const { error } = await supabase.rpc('release_sms_send', {
-    p_phone: params.phone,
-    p_ip_hash: params.ipHash
-  })
-
-  if (error) {
-    console.error('[AUTH] release_sms_send RPC failed:', error)
-  }
 }

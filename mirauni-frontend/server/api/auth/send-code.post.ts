@@ -1,10 +1,9 @@
 import crypto from 'crypto'
-import { getRequestIP } from 'h3'
 import { serverSupabaseServiceRole } from '#supabase/server'
 import { sendTencentSms } from '~/server/utils/tencent-sms'
 import {
+    getTrustedClientIp,
     hashRateLimitIp,
-    releaseSmsSend,
     reserveSmsSend
 } from '~/server/utils/auth-rate-limit'
 
@@ -19,8 +18,7 @@ export default defineEventHandler(async (event) => {
     }
 
     const supabaseAdmin = serverSupabaseServiceRole(event)
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
-    const ipHash = hashRateLimitIp(ip)
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
 
     // Database-backed reservation: survives process restarts and is atomic across instances.
     const reservation = await reserveSmsSend(supabaseAdmin, { phone, ipHash })
@@ -34,21 +32,22 @@ export default defineEventHandler(async (event) => {
     const code = crypto.randomInt(100000, 1000000).toString()
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
 
+    // Do NOT reset verify_attempts / locked_until on resend: the independent
+    // phone/challenge protection must survive a new code request.
     const { error: saveError } = await supabaseAdmin
         .from('sms_codes')
         .upsert({
             phone,
             code,
             expires_at: expiresAt,
-            created_at: new Date().toISOString(),
-            verify_attempts: 0,
-            locked_until: null
+            created_at: new Date().toISOString()
         }, {
             onConflict: 'phone'
         })
 
     if (saveError) {
-        await releaseSmsSend(supabaseAdmin, { phone, ipHash })
+        // Conservative: reservation stays consumed. No rollback that could
+        // incorrectly credit another concurrent request.
         console.error('保存验证码失败:', saveError)
         throw createError({
             statusCode: 500,
@@ -65,11 +64,17 @@ export default defineEventHandler(async (event) => {
         console.log(`========================================\n`)
     }
 
-    // In this isolated test environment SMS is mocked; no real phone number is contacted.
+    // Isolated tests mock SMS; no real phone number is contacted here.
     const sent = await sendTencentSms({ phone, code })
 
     if (!sent && !process.dev) {
-        await releaseSmsSend(supabaseAdmin, { phone, ipHash })
+        // Invalidate only this exact code, never another concurrent send's code.
+        await supabaseAdmin
+            .from('sms_codes')
+            .delete()
+            .eq('phone', phone)
+            .eq('code', code)
+            .eq('expires_at', expiresAt)
         throw createError({
             statusCode: 500,
             message: '短信发送失败，请稍后重试'

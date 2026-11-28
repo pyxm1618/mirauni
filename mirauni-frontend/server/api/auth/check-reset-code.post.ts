@@ -3,9 +3,8 @@
  * POST /api/auth/check-reset-code
  * Body: { phone: string, code: string }
  */
-import { getRequestIP } from 'h3'
 import { serverSupabaseServiceRole } from '#supabase/server'
-import { hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
+import { getTrustedClientIp, hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone, code } = await readBody(event)
@@ -17,8 +16,7 @@ export default defineEventHandler(async (event) => {
         })
     }
 
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
-    const ipHash = hashRateLimitIp(ip)
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
     const supabaseAdmin = serverSupabaseServiceRole(event)
 
     const isDevMasterCode = process.dev && code === '888888'

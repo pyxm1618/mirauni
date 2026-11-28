@@ -10,9 +10,8 @@
  * 4. 返回 session
  */
 import crypto from 'crypto'
-import { getRequestIP } from 'h3'
 import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/server'
-import { hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
+import { getTrustedClientIp, hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone, code } = await readBody(event)
@@ -35,8 +34,7 @@ export default defineEventHandler(async (event) => {
     const supabase = await serverSupabaseClient(event)
     const supabaseAdmin = serverSupabaseServiceRole(event)
 
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
-    const ipHash = hashRateLimitIp(ip)
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
     const isDevMasterCode = process.dev && code === '888888'
 
     // 1. 原子校验并消费验证码；错误计数保存在数据库中，可跨实例/重启生效。

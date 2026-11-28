@@ -383,6 +383,7 @@ DECLARE
   v_union public.auth_rate_limits%ROWTYPE;
   v_ip public.auth_rate_limits%ROWTYPE;
   v_code public.sms_codes%ROWTYPE;
+  v_phone_attempts integer;
   v_union_attempts integer;
   v_ip_attempts integer;
 BEGIN
@@ -416,7 +417,27 @@ BEGIN
 
   SELECT * INTO v_code FROM public.sms_codes WHERE phone = p_phone FOR UPDATE;
 
+  -- Independent phone/challenge dimension: sms_codes.verify_attempts / locked_until survive
+  -- code resend and source-IP changes because send-code does not reset these columns.
+  IF v_code.id IS NOT NULL
+     AND (v_code.locked_until IS NOT NULL AND v_code.locked_until > p_now) THEN
+    RETURN QUERY SELECT false, 'locked';
+    RETURN;
+  END IF;
+
   IF v_code.id IS NULL OR v_code.expires_at <= p_now OR v_code.code IS DISTINCT FROM p_code THEN
+    IF v_code.id IS NOT NULL THEN
+      UPDATE public.sms_codes
+         SET verify_attempts = verify_attempts + 1,
+             locked_until = CASE
+               WHEN verify_attempts + 1 >= p_max_attempts
+                 THEN p_now + make_interval(secs => p_window_seconds)
+               ELSE locked_until
+             END
+       WHERE phone = p_phone
+       RETURNING verify_attempts INTO v_phone_attempts;
+    END IF;
+
     UPDATE public.auth_rate_limits
        SET attempts = attempts + 1,
            locked_until = CASE
@@ -439,7 +460,9 @@ BEGIN
      WHERE key = v_ip_key
      RETURNING attempts INTO v_ip_attempts;
 
-    IF v_union_attempts >= p_max_attempts OR v_ip_attempts >= p_ip_max_attempts THEN
+    IF COALESCE(v_phone_attempts, 0) >= p_max_attempts
+       OR v_union_attempts >= p_max_attempts
+       OR v_ip_attempts >= p_ip_max_attempts THEN
       RETURN QUERY SELECT false, 'locked';
     ELSE
       RETURN QUERY SELECT false, 'invalid';
@@ -449,7 +472,8 @@ BEGIN
 
   IF p_consume THEN
     DELETE FROM public.sms_codes WHERE phone = p_phone;
-    DELETE FROM public.auth_rate_limits WHERE key IN (v_union_key, v_ip_key);
+    -- Shared IP protection is intentionally retained.
+    DELETE FROM public.auth_rate_limits WHERE key = v_union_key;
   END IF;
 
   RETURN QUERY SELECT true, 'ok';
@@ -464,6 +488,7 @@ CREATE OR REPLACE FUNCTION public.reserve_sms_send(
   p_ip_hash text,
   p_now timestamptz DEFAULT now(),
   p_phone_cooldown_seconds integer DEFAULT 60,
+  p_phone_max_per_hour integer DEFAULT 5,
   p_ip_max_per_hour integer DEFAULT 10,
   p_window_seconds integer DEFAULT 3600
 )
@@ -495,6 +520,20 @@ BEGIN
     RETURN;
   END IF;
 
+  -- Independent phone window: 60s cooldown plus a conservative hourly cap.
+  IF v_phone.window_started_at + make_interval(secs => p_window_seconds) <= p_now THEN
+    UPDATE public.auth_rate_limits
+       SET attempts = 0, window_started_at = p_now, locked_until = NULL
+     WHERE key = v_phone_key
+     RETURNING * INTO v_phone;
+  END IF;
+
+  IF v_phone.attempts >= p_phone_max_per_hour THEN
+    v_wait := ceil(extract(epoch FROM (v_phone.window_started_at + make_interval(secs => p_window_seconds) - p_now)))::integer;
+    RETURN QUERY SELECT false, GREATEST(v_wait, 1);
+    RETURN;
+  END IF;
+
   IF v_ip.locked_until IS NOT NULL AND v_ip.locked_until > p_now THEN
     v_wait := ceil(extract(epoch FROM (v_ip.locked_until - p_now)))::integer;
     RETURN QUERY SELECT false, v_wait;
@@ -517,7 +556,7 @@ BEGIN
   END IF;
 
   UPDATE public.auth_rate_limits
-     SET attempts = attempts + 1, window_started_at = p_now, locked_until = NULL, updated_at = p_now
+     SET attempts = attempts + 1, locked_until = NULL, updated_at = p_now
    WHERE key = v_phone_key;
   UPDATE public.auth_rate_limits
      SET attempts = attempts + 1, updated_at = p_now
@@ -527,24 +566,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.reserve_sms_send(text, text, timestamptz, integer, integer, integer) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reserve_sms_send(text, text, timestamptz, integer, integer, integer) TO service_role;
+REVOKE ALL ON FUNCTION public.reserve_sms_send(text, text, timestamptz, integer, integer, integer, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reserve_sms_send(text, text, timestamptz, integer, integer, integer, integer) TO service_role;
 
-CREATE OR REPLACE FUNCTION public.release_sms_send(
-  p_phone text,
-  p_ip_hash text
-)
-RETURNS void
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-BEGIN
-  UPDATE public.auth_rate_limits
-     SET attempts = GREATEST(attempts - 1, 0), locked_until = NULL, updated_at = now()
-   WHERE key IN ('send_phone:' || p_phone, 'send_ip:' || p_ip_hash);
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.release_sms_send(text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.release_sms_send(text, text) TO service_role;
+-- No release RPC: a reservation is consumed conservatively. A failed send never
+-- rolls back counters that may belong to other concurrent requests.
