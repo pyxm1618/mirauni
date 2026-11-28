@@ -1,41 +1,21 @@
 /**
  * 认证初始化插件
- * 
+ *
  * 功能：
  * 1. 初始化用户状态
- * 2. 处理微信登录回调的 session
+ * 2. 监听 Supabase 认证状态变化
+ *
+ * R1-01A / #18: 移除了历史 wechat_session URL 注入入口。
+ * 生产微信回调由服务端直接写入 Supabase session cookie，不再通过 URL 传递 token。
  */
 import { useAuthStore } from '~/stores/auth'
 
-export default defineNuxtPlugin(async (nuxtApp) => {
+export default defineNuxtPlugin(async () => {
     // 仅在客户端执行
     if (process.server) return
 
     const supabase = useSupabaseClient()
     const authStore = useAuthStore()
-    const route = useRoute()
-    const router = useRouter()
-
-    // 处理微信登录回调的 session
-    const wechatSession = route.query.wechat_session as string
-    if (wechatSession) {
-        try {
-            const sessionData = JSON.parse(decodeURIComponent(wechatSession))
-
-            if (sessionData.access_token && sessionData.refresh_token) {
-                await supabase.auth.setSession({
-                    access_token: sessionData.access_token,
-                    refresh_token: sessionData.refresh_token
-                })
-
-                // 清除 URL 中的 session 参数
-                const { wechat_session, ...otherQuery } = route.query
-                await router.replace({ query: otherQuery })
-            }
-        } catch (e) {
-            console.error('解析微信 session 失败:', e)
-        }
-    }
 
     // 初始化用户状态
     await authStore.init()

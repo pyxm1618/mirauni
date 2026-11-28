@@ -10,9 +10,8 @@
  * 4. 返回 session
  */
 import crypto from 'crypto'
-import { getRequestIP } from 'h3'
 import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/server'
-import { checkVerifyCodeRateLimit, incrementVerifyCodeAttempts, clearVerifyCodeAttempts } from '~/server/utils/reset-code-rate-limit'
+import { getTrustedClientIp, hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone, code } = await readBody(event)
@@ -35,28 +34,26 @@ export default defineEventHandler(async (event) => {
     const supabase = await serverSupabaseClient(event)
     const supabaseAdmin = serverSupabaseServiceRole(event)
 
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
     const isDevMasterCode = process.dev && code === '888888'
 
-    // 1. 验证验证码
-    let smsData = null
+    // 1. 原子校验并消费验证码；错误计数保存在数据库中，可跨实例/重启生效。
     if (!isDevMasterCode) {
-        // 非万能验证码，检查频率限制
-        checkVerifyCodeRateLimit(phone, ip)
+        const verdict = await verifySmsCode(supabaseAdmin, {
+            phone,
+            code,
+            ipHash,
+            consume: true
+        })
 
-        const { data, error: smsError } = await supabaseAdmin
-            .from('sms_codes')
-            .select()
-            .eq('phone', phone)
-            .eq('code', code)
-            .gt('expires_at', new Date().toISOString())
-            .single()
-
-        if (smsError || !data) {
-            // 校验失败，增加错误尝试次数并抛出 400/429 错误中断流程
-            incrementVerifyCodeAttempts(phone, ip)
+        if (!verdict.ok) {
+            throw createError({
+                statusCode: verdict.reason === 'locked' ? 429 : 400,
+                message: verdict.reason === 'locked'
+                    ? '尝试次数过多，请 5 分钟后再试'
+                    : '验证码错误或已过期'
+            })
         }
-        smsData = data
     } else {
         console.log(`[DEV] 使用万能验证码登录: ${phone}`)
     }
@@ -221,26 +218,8 @@ export default defineEventHandler(async (event) => {
     }
     authUser = signInData
 
-    // 只有全部成功登录后，才删除已使用的验证码并清空限频计数
-    if (!isDevMasterCode) {
-        try {
-            const { error: deleteError } = await supabaseAdmin
-                .from('sms_codes')
-                .delete()
-                .eq('phone', phone)
-            
-            if (deleteError) {
-                console.error('删除已使用验证码失败:', deleteError)
-            }
-        } catch (err) {
-            console.error('删除已使用验证码时发生异常:', err)
-        }
-
-        // 清空错误次数限制
-        clearVerifyCodeAttempts(phone, ip)
-    }
-
     // 5. 返回用户信息和 session
+    // 验证码已在步骤 1 的原子 RPC 中消费；无需二次删除或清理内存计数。
     return {
         success: true,
         user: {

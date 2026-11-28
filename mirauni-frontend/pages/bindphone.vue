@@ -73,13 +73,8 @@
 </template>
 
 <script setup lang="ts">
-import { useAuthStore } from '~/stores/auth'
-
 const route = useRoute()
-const router = useRouter()
-const supabase = useSupabaseClient()
-const authStore = useAuthStore()
-const { sendSmsCode, bindPhone } = useAuth()
+const { sendSmsCode } = useAuth()
 const { t } = useI18n()
 
 // 从 URL 解析微信信息
@@ -138,35 +133,9 @@ async function sendCode() {
 
 // 绑定手机号
 async function handleSubmit() {
-  if (!wxOpenid) {
-    error.value = t('auth.error.missingWechat')
-    return
-  }
-
-  error.value = ''
-  isSubmitting.value = true
-
-  try {
-    const response = await bindPhone(phone.value, code.value, wxOpenid)
-    
-    if (response.success && response.session) {
-      // 设置 session
-      await supabase.auth.setSession({
-        access_token: response.session.access_token,
-        refresh_token: response.session.refresh_token
-      })
-
-      // 更新 store
-      authStore.setUser(response.user as any)
-
-      // 跳转
-      await router.push('/')
-    }
-  } catch (e: any) {
-    error.value = e.data?.message || e.message || t('auth.error.bindFailed')
-  } finally {
-    isSubmitting.value = false
-  }
+  // R1-01A: this legacy binding flow is retired server-side (HTTP 410).
+  // Never submit a client-supplied openid or consume a session from this page.
+  error.value = '该绑定入口已停用，请使用微信登录或手机号登录'
 }
 
 // 倒计时

@@ -4,16 +4,16 @@
  * Body: { phone: string, code: string, newPassword: string }
  */
 import { serverSupabaseServiceRole } from '#supabase/server'
-import { getRequestIP } from 'h3'
 import { hashPassword } from '../../utils/password'
+import { getTrustedClientIp, hashRateLimitIp, verifySmsCode } from '~/server/utils/auth-rate-limit'
 
 export default defineEventHandler(async (event) => {
     const { phone, code, newPassword } = await readBody(event)
 
-    if (!phone || !code || !newPassword) {
+    if (!phone || !/^1[3-9]\d{9}$/.test(phone) || !code || !/^\d{6}$/.test(code) || !newPassword) {
         throw createError({
             statusCode: 400,
-            message: '参数不完整'
+            message: '参数不完整或格式错误'
         })
     }
 
@@ -26,27 +26,28 @@ export default defineEventHandler(async (event) => {
 
     const supabaseAdmin = serverSupabaseServiceRole(event)
 
-    // 1. 验证验证码
-    const ip = getRequestIP(event, { xForwardedFor: true }) || '127.0.0.1'
-    checkResetCodeRateLimit(phone, ip)
+    // 1. 原子校验并消费验证码，错误计数持久化在数据库中。
+    const ipHash = hashRateLimitIp(getTrustedClientIp(event))
 
     // 开发模式支持万能验证码
     const isDevMasterCode = process.dev && code === '888888'
-    let isCodeVerified = false
 
     if (!isDevMasterCode) {
-        const { data: smsData, error: smsError } = await supabaseAdmin
-            .from('sms_codes')
-            .select()
-            .eq('phone', phone)
-            .eq('code', code)
-            .gt('expires_at', new Date().toISOString())
-            .maybeSingle()
+        const verdict = await verifySmsCode(supabaseAdmin, {
+            phone,
+            code,
+            ipHash,
+            consume: true
+        })
 
-        if (smsError || !smsData) {
-            incrementResetCodeAttempts(phone, ip)
+        if (!verdict.ok) {
+            throw createError({
+                statusCode: verdict.reason === 'locked' ? 429 : 400,
+                message: verdict.reason === 'locked'
+                    ? '尝试次数过多，请 5 分钟后再试'
+                    : '验证码错误或已过期'
+            })
         }
-        isCodeVerified = true
     }
 
     // 2. 查找用户
@@ -97,11 +98,7 @@ export default defineEventHandler(async (event) => {
         })
     }
 
-    // 5. 成功后删除验证码并清除频率限制尝试次数
-    if (isCodeVerified) {
-        await supabaseAdmin.from('sms_codes').delete().eq('phone', phone)
-    }
-    clearResetCodeAttempts(phone, ip)
+    // 5. 验证码已在步骤 1 原子消费，无需二次删除或清理内存计数。
 
     return {
         success: true,
